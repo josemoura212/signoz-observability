@@ -20,11 +20,11 @@ receivers:
       network: {}
       paging: {}
 
-  # 30 s escondia rajada de disco: em 04/12 o pico de 5 s foi 1.386 MB/s com média do minuto em 326 MB/s.
+  # 30 s escondia rajada de disco: em 04/12 o pico de 5 s foi 1.386 MB/s com média do minuto em 326 MB/s. A 1 s são ~1,9 milhão de amostras/dia por host (0,5% do SigNoz).
   # Só os discos inteiros: partições e loop dobravam as séries sem informação nova (110 por host a 10 s → 22 a 5 s).
   hostmetrics/rapido:
     root_path: /hostfs
-    collection_interval: 5s
+    collection_interval: 1s
     scrapers:
       disk:
         include:
