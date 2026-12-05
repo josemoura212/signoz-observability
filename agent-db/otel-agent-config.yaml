@@ -16,10 +16,20 @@ receivers:
             enabled: true
       load: {}
       memory: {}
-      disk: {}
       filesystem: {}
       network: {}
       paging: {}
+
+  # 30 s escondia rajada de disco: em 04/12 o pico de 5 s foi 1.386 MB/s com média do minuto em 326 MB/s.
+  # Só os discos inteiros: partições e loop dobravam as séries sem informação nova (110 por host a 10 s → 22 a 5 s).
+  hostmetrics/rapido:
+    root_path: /hostfs
+    collection_interval: 5s
+    scrapers:
+      disk:
+        include:
+          devices: [sda, sdb]
+          match_type: strict
 
   postgresql:
     endpoint: ${env:PG_HOST}:${env:PG_PORT}
@@ -46,6 +56,97 @@ receivers:
         enabled: true
       postgresql.wal.delay:
         enabled: true
+      postgresql.temp.io:
+        enabled: true
+      postgresql.tup_inserted:
+        enabled: true
+      postgresql.tup_updated:
+        enabled: true
+      postgresql.tup_deleted:
+        enabled: true
+      postgresql.tup_fetched:
+        enabled: true
+      postgresql.tup_returned:
+        enabled: true
+    events:
+      db.server.query_sample:
+        enabled: true
+      db.server.top_query:
+        enabled: true
+    query_sample_collection:
+      max_rows_per_query: 200
+    # O receiver ordena por calls e corta em max_rows antes de escolher o top por tempo: com corte baixo,
+    # a query pesada chamada poucas vezes (count de 55 s) some do top.
+    # O cache dos deltas tem top_n_query * 20 entradas e cada linha ocupa 10: abaixo de max_rows / 2 o LRU
+    # descarta e o acumulado da vida volta como se fosse delta. Só sai evento de query que rodou no intervalo.
+    # max_explain_each_interval 0: o EXPLAIN do receiver roda SET plan_cache_mode no banco, proibido aqui.
+    top_query_collection:
+      max_rows_per_query: 10000
+      top_n_query: 6000
+      max_explain_each_interval: 0
+
+  sqlquery/pg:
+    driver: postgres
+    datasource: host=${env:PG_HOST} port=${env:PG_PORT} user=${env:PG_USER} password=${env:PG_PASSWORD} dbname=${env:PG_DATABASE} sslmode=disable application_name=otel-sqlquery
+    max_open_conn: 1
+    collection_interval: 30s
+    queries:
+      - sql: >-
+          SELECT backend_type, object, context,
+            COALESCE(reads, 0) * op_bytes AS read_bytes,
+            COALESCE(writes, 0) * op_bytes AS write_bytes,
+            COALESCE(extends, 0) * op_bytes AS extend_bytes,
+            COALESCE(hits, 0) AS hits,
+            COALESCE(evictions, 0) AS evictions,
+            COALESCE(fsyncs, 0) AS fsyncs,
+            COALESCE(read_time, 0)::float8 AS read_time_ms,
+            COALESCE(write_time, 0)::float8 AS write_time_ms
+          FROM pg_stat_io
+          WHERE COALESCE(reads, 0) + COALESCE(writes, 0) + COALESCE(extends, 0) + COALESCE(hits, 0) > 0
+        metrics:
+          - {metric_name: pg.io.read.bytes, value_column: read_bytes, attribute_columns: [backend_type, object, context], value_type: int, data_type: sum, monotonic: true, unit: By}
+          - {metric_name: pg.io.write.bytes, value_column: write_bytes, attribute_columns: [backend_type, object, context], value_type: int, data_type: sum, monotonic: true, unit: By}
+          - {metric_name: pg.io.extend.bytes, value_column: extend_bytes, attribute_columns: [backend_type, object, context], value_type: int, data_type: sum, monotonic: true, unit: By}
+          - {metric_name: pg.io.hits, value_column: hits, attribute_columns: [backend_type, object, context], value_type: int, data_type: sum, monotonic: true}
+          - {metric_name: pg.io.evictions, value_column: evictions, attribute_columns: [backend_type, object, context], value_type: int, data_type: sum, monotonic: true}
+          - {metric_name: pg.io.fsyncs, value_column: fsyncs, attribute_columns: [backend_type, object, context], value_type: int, data_type: sum, monotonic: true}
+          - {metric_name: pg.io.read.time, value_column: read_time_ms, attribute_columns: [backend_type, object, context], value_type: double, data_type: sum, monotonic: true, unit: ms}
+          - {metric_name: pg.io.write.time, value_column: write_time_ms, attribute_columns: [backend_type, object, context], value_type: double, data_type: sum, monotonic: true, unit: ms}
+      - sql: >-
+          SELECT wal_records, wal_fpi, wal_bytes::bigint AS wal_bytes, wal_buffers_full,
+            wal_write, wal_sync, wal_write_time::float8 AS wal_write_time, wal_sync_time::float8 AS wal_sync_time
+          FROM pg_stat_wal
+        metrics:
+          - {metric_name: pg.wal.records, value_column: wal_records, value_type: int, data_type: sum, monotonic: true}
+          - {metric_name: pg.wal.fpi, value_column: wal_fpi, value_type: int, data_type: sum, monotonic: true}
+          - {metric_name: pg.wal.bytes, value_column: wal_bytes, value_type: int, data_type: sum, monotonic: true, unit: By}
+          - {metric_name: pg.wal.buffers_full, value_column: wal_buffers_full, value_type: int, data_type: sum, monotonic: true}
+          - {metric_name: pg.wal.write, value_column: wal_write, value_type: int, data_type: sum, monotonic: true}
+          - {metric_name: pg.wal.sync, value_column: wal_sync, value_type: int, data_type: sum, monotonic: true}
+          - {metric_name: pg.wal.write.time, value_column: wal_write_time, value_type: double, data_type: sum, monotonic: true, unit: ms}
+          - {metric_name: pg.wal.sync.time, value_column: wal_sync_time, value_type: double, data_type: sum, monotonic: true, unit: ms}
+      - sql: >-
+          SELECT
+            COALESCE(CASE WHEN pg_is_in_recovery() THEN pg_wal_lsn_diff(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) END, 0)::bigint AS replay_lag_bytes,
+            COALESCE(CASE WHEN pg_is_in_recovery() THEN EXTRACT(EPOCH FROM now() - pg_last_xact_replay_timestamp()) END, 0)::float8 AS replay_lag_seconds
+        metrics:
+          - {metric_name: pg.replica.replay_lag.bytes, value_column: replay_lag_bytes, value_type: int, data_type: gauge, unit: By}
+          - {metric_name: pg.replica.replay_lag.seconds, value_column: replay_lag_seconds, value_type: double, data_type: gauge, unit: s}
+
+  # Retrato a cada 10 s do que as conexões ativas esperam: IO/DataFileRead = disco, Lock = trava, CPU = rodando.
+  sqlquery/pg_waits:
+    driver: postgres
+    datasource: host=${env:PG_HOST} port=${env:PG_PORT} user=${env:PG_USER} password=${env:PG_PASSWORD} dbname=${env:PG_DATABASE} sslmode=disable application_name=otel-sqlquery
+    max_open_conn: 1
+    collection_interval: 10s
+    queries:
+      - sql: >-
+          SELECT COALESCE(wait_event_type, 'CPU') AS wait_event_type, COALESCE(wait_event, 'running') AS wait_event, count(*) AS backends
+          FROM pg_stat_activity
+          WHERE state = 'active' AND backend_type = 'client backend' AND pid <> pg_backend_pid()
+          GROUP BY 1, 2
+        metrics:
+          - {metric_name: pg.active.waits, value_column: backends, attribute_columns: [wait_event_type, wait_event], value_type: int, data_type: gauge}
 
   prometheus/pgbouncer:
     config:
@@ -126,11 +227,11 @@ service:
       exporters: [otlp_grpc]
 
     metrics:
-      receivers: [otlp, hostmetrics, postgresql, prometheus/pgbouncer]
+      receivers: [otlp, hostmetrics, hostmetrics/rapido, postgresql, sqlquery/pg, sqlquery/pg_waits, prometheus/pgbouncer]
       processors: [memory_limiter, resourcedetection, resource, batch]
       exporters: [otlp_grpc]
 
     logs:
-      receivers: [otlp, filelog/pglog]
+      receivers: [otlp, filelog/pglog, postgresql]
       processors: [memory_limiter, resourcedetection, resource, batch]
       exporters: [otlp_grpc]
